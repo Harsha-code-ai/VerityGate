@@ -1,6 +1,5 @@
 
 import pytest
-
 from app.chunking import chunk_pages
 from app.config import Settings
 from app.llm import LLMConfigError, get_llm, validate_llm_config
@@ -20,7 +19,6 @@ from app.security import (
     verify_token,
 )
 from conftest import REPORT_PAGES, make_pdf
-
 
 # ---- PDF validation / extraction ----
 
