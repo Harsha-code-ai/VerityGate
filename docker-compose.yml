@@ -40,7 +40,7 @@ services:
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
       OCR_ENABLED: ${OCR_ENABLED:-true}
-      PRELOAD_MODELS: ${PRELOAD_MODELS:-true}
+      PRELOAD_MODELS: ${PRELOAD_MODELS:-false}
     volumes:
       - app_data:/data
       - hf_cache:/models

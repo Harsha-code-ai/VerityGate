@@ -28,21 +28,9 @@ RUN useradd --create-home --uid 10001 verigate && \
     mkdir -p /data /models && \
     chown -R verigate:verigate /data /models
 
-FROM base AS runtime
-
-COPY app ./app
-
-USER verigate
-
-EXPOSE 8000
-
-# Behind nginx every request comes from the proxy.
-ENV FORWARDED_ALLOW_IPS="*"
-
-HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=5 \
-  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status==200 else 1)"
-
-CMD ["uvicorn", "app.main:app_factory", "--factory", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--timeout-graceful-shutdown", "20"]
+# ==========================================
+# TEST STAGE
+# ==========================================
 
 FROM base AS test
 
@@ -63,3 +51,24 @@ USER verigate
 # Fast tests with deterministic stand-in models.
 # For real-model tests: pytest -m real_models
 CMD ["pytest", "-q"]
+
+# ==========================================
+# PRODUCTION RUNTIME STAGE
+# Keep this stage LAST.
+# ==========================================
+
+FROM base AS runtime
+
+COPY app ./app
+
+USER verigate
+
+EXPOSE 8000
+
+# Behind nginx every request comes from the proxy.
+ENV FORWARDED_ALLOW_IPS="*"
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=5 \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status==200 else 1)"
+
+CMD ["uvicorn", "app.main:app_factory", "--factory", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--timeout-graceful-shutdown", "20"]

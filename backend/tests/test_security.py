@@ -1,3 +1,4 @@
+
 """Authentication, authorisation, data isolation and upload hardening."""
 import json
 
@@ -89,15 +90,34 @@ def test_failed_document_is_reprocessed_when_the_same_file_is_uploaded_again(cli
     assert client.get(f"/api/documents/{first['id']}", headers=auth).json()["status"] == "ready"
 
 
-def test_extraction_warnings_are_exposed_to_the_user(client, auth):
+def test_extraction_warnings_are_exposed_to_the_user(client, auth, svc):
     import pymupdf
 
+    # Keep this test consistent even if Render has OCR_ENABLED=true.
+    svc.settings.ocr_enabled = False
+
     doc = pymupdf.open()
-    doc.new_page().insert_textbox(pymupdf.Rect(50, 50, 550, 200), "A readable page with enough words to be indexed by the extractor.", fontsize=11)
-    doc.new_page()  # blank page
-    r = client.post("/api/documents", headers=auth, files={"file": ("mixed.pdf", doc.tobytes(), "application/pdf")})
-    info = client.get(f"/api/documents/{r.json()['id']}", headers=auth).json()
-    assert info["status"] == "ready" and any("no text layer" in w for w in info["warnings"])
+    doc.new_page().insert_textbox(
+        pymupdf.Rect(50, 50, 550, 200),
+        "A readable page with enough words to be indexed by the extractor.",
+        fontsize=11,
+    )
+    doc.new_page()  # Blank page with no text layer.
+
+    r = client.post(
+        "/api/documents",
+        headers=auth,
+        files={"file": ("mixed.pdf", doc.tobytes(), "application/pdf")},
+    )
+    assert r.status_code == 202, r.text
+
+    info = client.get(
+        f"/api/documents/{r.json()['id']}",
+        headers=auth,
+    ).json()
+
+    assert info["status"] == "ready"
+    assert any("no text layer" in w for w in info["warnings"])
 
 
 def test_ready_endpoint_describes_models_without_leaking_secrets(client, svc):
