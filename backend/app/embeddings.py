@@ -48,7 +48,6 @@ class SentenceTransformerEmbedder:
 
                 # Limit CPU thread usage to reduce memory overhead.
                 torch.set_num_threads(1)
-                torch.set_num_interop_threads(1)
 
                 log.info(
                     "Loading embedding model %s (low-memory mode)",
