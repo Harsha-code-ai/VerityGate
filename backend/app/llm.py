@@ -3,7 +3,8 @@
 Configurable LLM providers with automatic primary-to-backup failover.
 
 Supports Anthropic, OpenAI-compatible APIs and Ollama.
-A temporary failure on the primary provider triggers the configured backup.
+Cloudflare GLM models run with thinking disabled so completion tokens
+are used for the actual response.
 """
 
 from __future__ import annotations
@@ -113,7 +114,7 @@ class AnthropicClient:
 
 
 class OpenAIClient:
-    """Works with OpenAI-compatible APIs, including Gemini and Groq."""
+    """Works with OpenAI-compatible APIs, including Cloudflare and Groq."""
 
     def __init__(self, s: Settings):
         self.base = (
@@ -123,18 +124,35 @@ class OpenAIClient:
         self.key = s.llm_api_key
         self.timeout = s.llm_timeout_seconds
 
+        # Detect Cloudflare GLM models.
+        self.is_cloudflare_glm = (
+            self.model.startswith("@cf/")
+            and "api.cloudflare.com" in self.base.lower()
+        )
+
     def complete(self, system: str, user: str, max_tokens: int) -> str:
         body = {
             "model": self.model,
-            "temperature": 0,
-            "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }
 
+        if self.is_cloudflare_glm:
+            # GLM-4.7-Flash enables reasoning by default.
+            # Disable thinking to receive the actual answer.
+            body["max_completion_tokens"] = max_tokens
+            body["chat_template_kwargs"] = {
+                "enable_thinking": False
+            }
+        else:
+            # Standard OpenAI-compatible provider settings.
+            body["temperature"] = 0
+            body["max_tokens"] = max_tokens
+
         url = f"{self.base}/chat/completions"
+
         headers = {
             "Authorization": f"Bearer {self.key}"
         }
@@ -155,15 +173,14 @@ class OpenAIClient:
             ):
                 raise
 
-            # Some newer OpenAI-compatible models require
+            # Compatibility retry for providers requiring
             # max_completion_tokens instead of max_tokens.
             body = {
                 key: value
                 for key, value in body.items()
                 if key not in ("max_tokens", "temperature")
-            } | {
-                "max_completion_tokens": max_tokens
             }
+            body["max_completion_tokens"] = max_tokens
 
             data = _post(url, headers, body, self.timeout)
 
@@ -171,6 +188,13 @@ class OpenAIClient:
             choice = data["choices"][0]
             message = choice["message"]
             content = message.get("content") or ""
+
+            if not isinstance(content, str):
+                raise LLMError(
+                    "The LLM returned an unsupported content format."
+                )
+
+            content = content.strip()
 
             usage = data.get("usage") or {}
             token_details = (
@@ -185,11 +209,7 @@ class OpenAIClient:
                     "ctx": {
                         "model": self.model,
                         "finish_reason": choice.get("finish_reason"),
-                        "content_length": (
-                            len(content)
-                            if isinstance(content, str)
-                            else -1
-                        ),
+                        "content_length": len(content),
                         "content_type": type(content).__name__,
                         "prompt_tokens": usage.get("prompt_tokens"),
                         "completion_tokens": usage.get("completion_tokens"),
@@ -201,12 +221,13 @@ class OpenAIClient:
                 },
             )
 
-            if not isinstance(content, str):
+            if not content:
                 raise LLMError(
-                    "The LLM returned an unsupported content format."
+                    "The LLM returned an empty response. "
+                    "Check the model's completion-token limit and settings."
                 )
 
-            return content.strip()
+            return content
 
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMError(
@@ -453,7 +474,7 @@ def get_llm(s: Settings) -> LLMClient:
         "ollama": OllamaClient,
     }[provider](s)
 
-    # If no Groq key is configured, retain the original single-provider mode.
+    # If no Groq key is configured, retain single-provider mode.
     if not s.groq_api_key.strip():
         log.warning(
             "Groq backup is not configured. Using primary LLM only."

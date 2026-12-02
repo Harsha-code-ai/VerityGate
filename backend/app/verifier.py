@@ -9,19 +9,31 @@ Decision procedure:
 3. CONTRADICT requires strict relevance and strong contradiction or a hard conflict.
 4. Otherwise, the claim is NOT_ESTABLISHED.
 
-A SUPPORTED label means the evidence supports the claim according to the model
-and deterministic checks. It does not mean the claim is true in the real world.
+A SUPPORTED label means the evidence supports the claim according to the
+model and deterministic checks. It does not mean the claim is true in the
+real world.
 """
+
 from __future__ import annotations
 
+import json
 import logging
+import math
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
+import httpx
+
 from .claims import ParsedClaim
-from .evidence import EvidenceUnit, Relevance, build_units, profile_claim, relevance
+from .evidence import (
+    EvidenceUnit,
+    Relevance,
+    build_units,
+    profile_claim,
+    relevance,
+)
 from .numeric import QuantityCheck, compare_quantities
 from .retrieval import Passage
 from .textutils import direction_of
@@ -175,7 +187,7 @@ class TransformersNLI:
                 self.model_name
             ).eval()
 
-            self._labels = resolve_nli_labels(
+            labels = resolve_nli_labels(
                 model.config.id2label,
                 self.model_name,
                 self.label_order,
@@ -183,12 +195,14 @@ class TransformersNLI:
 
             self._tok = tok
             self._model = model
+            self._labels = labels
 
             try:
                 self.self_test()
-            except RuntimeError:
+            except Exception:
                 self._model = None
                 self._tok = None
+                self._labels = {}
                 raise
 
     def _probabilities(
@@ -200,13 +214,10 @@ class TransformersNLI:
         probs: list[list[float]] = []
         truncated: list[bool] = []
 
-        # Process one pair at a time to reduce peak memory.
-        for i in range(len(pairs)):
-            batch = pairs[i : i + 1]
-
+        for premise, hypothesis in pairs:
             enc = self._tok(
-                [p for p, _ in batch],
-                [h for _, h in batch],
+                [premise],
+                [hypothesis],
                 padding=True,
                 truncation="only_first",
                 max_length=self.max_length,
@@ -214,20 +225,16 @@ class TransformersNLI:
             )
 
             full = self._tok(
-                [p for p, _ in batch],
-                [h for _, h in batch],
+                premise,
+                hypothesis,
                 truncation=False,
             )["input_ids"]
 
-            truncated.extend(
-                len(ids) > self.max_length for ids in full
-            )
+            truncated.append(len(full) > self.max_length)
 
             with torch.inference_mode():
                 logits = self._model(**enc).logits
-                probs.extend(
-                    torch.softmax(logits, dim=-1).tolist()
-                )
+                probs.extend(torch.softmax(logits, dim=-1).tolist())
 
         return probs, truncated
 
@@ -236,15 +243,17 @@ class TransformersNLI:
         row: list[float],
         truncated: bool,
     ) -> NLIScores:
-        lab = self._labels
+        labels = self._labels
 
         return NLIScores(
-            row[lab["entailment"]],
-            row[lab["contradiction"]]
-            if "contradiction" in lab
-            else 0.0,
-            row[lab["neutral"]],
-            truncated,
+            entailment=row[labels["entailment"]],
+            contradiction=(
+                row[labels["contradiction"]]
+                if "contradiction" in labels
+                else 0.0
+            ),
+            neutral=row[labels["neutral"]],
+            truncated=truncated,
         )
 
     def self_test(self) -> None:
@@ -283,9 +292,258 @@ class TransformersNLI:
         probs, truncated = self._probabilities(pairs)
 
         return [
-            self._to_scores(row, is_truncated)
-            for row, is_truncated in zip(probs, truncated)
+            self._to_scores(row, was_truncated)
+            for row, was_truncated in zip(probs, truncated)
         ]
+
+
+class CloudflareNLI:
+    """Cloudflare Workers AI chat-model based NLI classifier.
+
+    IMPORTANT:
+    These are model-generated heuristic scores, not calibrated NLI
+    probabilities. Validate them against a labelled evaluation dataset
+    before relying on the existing probability thresholds.
+    """
+
+    SYSTEM_PROMPT = """
+You are a strict natural language inference classifier.
+
+Compare the evidence sentence with the claim.
+
+Return exactly one JSON object with these three numeric fields:
+{
+  "entailment": 0.0,
+  "contradiction": 0.0,
+  "neutral": 1.0
+}
+
+Rules:
+- entailment: the evidence directly supports the complete claim.
+- contradiction: the evidence directly conflicts with the claim.
+- neutral: the evidence neither proves nor directly contradicts the claim.
+- Do not use outside knowledge.
+- Do not assume missing information.
+- Do not treat a related topic as proof.
+- Pay attention to dates, numbers, names, units and direction of change.
+- If the evidence does not state an important detail, prefer neutral.
+- The three scores must be between 0 and 1 and sum to 1.
+- Be conservative when evidence is incomplete or ambiguous.
+- Return JSON only, without Markdown.
+""".strip()
+
+    def __init__(
+        self,
+        account_id: str,
+        api_token: str,
+        model_name: str = "@cf/zai-org/glm-4.7-flash",
+        base_url: str = "https://api.cloudflare.com/client/v4/accounts",
+        timeout: float = 60.0,
+    ):
+        if not account_id or not api_token:
+            raise RuntimeError(
+                "Cloudflare NLI requires CF_ACCOUNT_ID and CF_API_TOKEN."
+            )
+
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Cloudflare NLI timeout must be positive.")
+
+        self.model_name = model_name
+        self.endpoint = (
+            f"{base_url.rstrip('/')}/{account_id.strip()}"
+            "/ai/v1/chat/completions"
+        )
+        self.api_token = api_token.strip()
+        self.timeout = timeout
+
+    @staticmethod
+    def _extract_json(content: str) -> dict:
+        """Extract one JSON object, allowing harmless surrounding text."""
+        content = content.strip()
+
+        if content.startswith("```"):
+            content = content.split("\n", 1)[-1]
+            content = content.rsplit("```", 1)[0].strip()
+
+        decoder = json.JSONDecoder()
+
+        for index, character in enumerate(content):
+            if character != "{":
+                continue
+
+            try:
+                value, _ = decoder.raw_decode(content[index:])
+            except json.JSONDecodeError:
+                continue
+
+            if isinstance(value, dict):
+                return value
+
+        raise RuntimeError(
+            "Cloudflare NLI response did not contain a valid JSON object."
+        )
+
+    @staticmethod
+    def _get_content(result: dict) -> str:
+        """Read chat completion text and report empty responses clearly."""
+        try:
+            choices = result["choices"]
+            message = choices[0]["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError(
+                "Cloudflare returned an unexpected chat response."
+            ) from exc
+
+        content = message.get("content")
+
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict):
+                    value = part.get("text")
+                    if isinstance(value, str):
+                        parts.append(value)
+
+            combined = "".join(parts).strip()
+            if combined:
+                return combined
+
+        finish_reason = choices[0].get("finish_reason", "unknown")
+        raise RuntimeError(
+            "Cloudflare returned no text content for the NLI response "
+            f"(finish_reason={finish_reason})."
+        )
+
+    def _classify(
+        self,
+        premise: str,
+        hypothesis: str,
+    ) -> NLIScores:
+        user_prompt = (
+            "EVIDENCE SENTENCE:\n"
+            f"{premise}\n\n"
+            "CLAIM:\n"
+            f"{hypothesis}"
+        )
+
+        try:
+            response = httpx.post(
+                self.endpoint,
+                headers={
+                    "Authorization": f"Bearer {self.api_token}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.model_name,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": self.SYSTEM_PROMPT,
+                        },
+                        {
+                            "role": "user",
+                            "content": user_prompt,
+                        },
+                    ],
+                    "max_completion_tokens": 256,
+                    "chat_template_kwargs": {
+                        "enable_thinking": False
+                    },
+                },
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                "Cloudflare NLI request timed out."
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            body = exc.response.text[:500]
+            raise RuntimeError(
+                f"Cloudflare NLI returned HTTP {status}: {body}"
+            ) from exc
+        except httpx.RequestError as exc:
+            raise RuntimeError(
+                "Could not connect to Cloudflare Workers AI."
+            ) from exc
+
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "Cloudflare returned a non-JSON API response."
+            ) from exc
+
+        content = self._get_content(result)
+        scores = self._extract_json(content)
+
+        required = ("entailment", "contradiction", "neutral")
+        values = []
+
+        for name in required:
+            value = scores.get(name)
+
+            if isinstance(value, bool) or not isinstance(
+                value, (int, float)
+            ):
+                raise RuntimeError(
+                    f"Cloudflare NLI returned an invalid '{name}' score."
+                )
+
+            value = float(value)
+
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise RuntimeError(
+                    f"Cloudflare NLI returned an out-of-range '{name}' score."
+                )
+
+            values.append(value)
+
+        total = sum(values)
+
+        if total <= 0 or abs(total - 1.0) > 0.05:
+            raise RuntimeError(
+                "Cloudflare NLI scores do not sum to approximately 1."
+            )
+
+        entailment, contradiction, neutral = (
+            value / total for value in values
+        )
+
+        return NLIScores(
+            entailment=entailment,
+            contradiction=contradiction,
+            neutral=neutral,
+        )
+
+    def predict(
+        self,
+        pairs: list[tuple[str, str]],
+    ) -> list[NLIScores]:
+        if not pairs:
+            return []
+
+        results: list[NLIScores] = []
+
+        for premise, hypothesis in pairs:
+            try:
+                results.append(
+                    self._classify(premise, hypothesis)
+                )
+            except Exception:
+                log.exception(
+                    "Cloudflare NLI classification failed."
+                )
+                raise
+
+        return results
 
 
 @dataclass
@@ -385,6 +643,9 @@ class ClaimVerifier:
         passages: list[Passage],
         term_df: Mapping[str, float] | None = None,
     ) -> list[ClaimResult]:
+        if not claims:
+            return []
+
         cfg = self.cfg
 
         cited_all = {
@@ -424,7 +685,7 @@ class ClaimVerifier:
                 r = relevance(
                     prof,
                     unit,
-                    sims[ci][ui] if sims else None,
+                    sims[ci][ui] if sims is not None else None,
                 )
 
                 if unit.chunk_id in cited_here:
@@ -450,7 +711,15 @@ class ClaimVerifier:
             for unit, _ in plan
         ]
 
-        scores = iter(self.nli.predict(pairs))
+        predicted = self.nli.predict(pairs)
+
+        if len(predicted) != len(pairs):
+            raise RuntimeError(
+                "NLI model returned a different number of scores "
+                "than the number of evidence/claim pairs."
+            )
+
+        scores = iter(predicted)
         results: list[ClaimResult] = []
 
         for cl, prof, plan in zip(claims, profiles, plans):

@@ -53,7 +53,14 @@ class Settings(BaseSettings):
     # --- vector store ---
     qdrant_url: str = "http://qdrant:6333"
     qdrant_api_key: str = ""
-    qdrant_collection: str = "verigate_chunks"
+    qdrant_collection: str = "verigate_chunks_bge"
+
+    # --- Cloudflare Workers AI ---
+    cf_account_id: str = ""
+    cf_api_token: str = ""
+    cf_chat_model: str = "@cf/zai-org/glm-4.7-flash"
+    cf_embedding_model: str = "@cf/baai/bge-small-en-v1.5"
+    cf_base_url: str = "https://api.cloudflare.com/client/v4/accounts"
 
     # --- embeddings / retrieval ---
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -68,6 +75,7 @@ class Settings(BaseSettings):
     reranker_enabled: bool = False
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
+    # --- LLM ---
     llm_provider: str = ""
     llm_model: str = ""
     llm_api_key: str = ""
@@ -81,10 +89,8 @@ class Settings(BaseSettings):
     # --- Local LLM ---
     ollama_base_url: str = "http://ollama:11434"
 
-    # Increased from 700 to 3000 to give reasoning models
-    # more room to produce their final answer.
     llm_max_tokens: int = 3000
-    llm_timeout_seconds: float = 14.0
+    llm_timeout_seconds: float = 60.0
 
     # --- verification ---
     nli_model: str = "cross-encoder/nli-deberta-v3-small"
