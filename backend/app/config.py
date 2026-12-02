@@ -90,7 +90,7 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://ollama:11434"
 
     llm_max_tokens: int = 3000
-    llm_timeout_seconds: float = 60.0
+    llm_timeout_seconds: float = 190.0
 
     # --- verification ---
     nli_model: str = "cross-encoder/nli-deberta-v3-small"
