@@ -90,8 +90,6 @@ class Services:
     def warm_models(self) -> None:
         """Warm configured inference services and record their status."""
 
-        # Embedding warmup checks that the configured embedding provider
-        # can actually respond.
         embedding_warmup = getattr(self.embedder, "warmup", None)
 
         if embedding_warmup is None:
@@ -101,13 +99,9 @@ class Services:
                 embedding_warmup()
                 self.model_status["embedding"] = "ready"
             except Exception as exc:
-                self.model_status["embedding"] = (
-                    f"error: {str(exc)[:200]}"
-                )
+                self.model_status["embedding"] = f"error: {str(exc)[:200]}"
                 log.exception("Could not warm embedding provider")
 
-        # Cloudflare NLI is remote and does not need a local model load.
-        # Its first real classification request checks connectivity.
         if isinstance(self.nli, CloudflareNLI):
             self.model_status["nli"] = "configured (remote, lazy)"
         else:
@@ -120,9 +114,7 @@ class Services:
                     loader()
                     self.model_status["nli"] = "ready"
                 except Exception as exc:
-                    self.model_status["nli"] = (
-                        f"error: {str(exc)[:200]}"
-                    )
+                    self.model_status["nli"] = f"error: {str(exc)[:200]}"
                     log.exception("Could not load NLI model")
 
 
@@ -153,6 +145,27 @@ def build_services(
     cloudflare_configured = bool(
         settings.cf_account_id and settings.cf_api_token
     )
+
+    # Safe diagnostic: never log the actual credentials.
+    log.info(
+        "Cloudflare configuration check: account_id_present=%s, token_present=%s",
+        bool(settings.cf_account_id),
+        bool(settings.cf_api_token),
+    )
+
+    # In production, do not silently use local models when Cloudflare
+    # credentials are missing. This prevents incompatible embeddings
+    # from being written into the Cloudflare BGE collection.
+    if (
+        settings.app_env == "production"
+        and not cloudflare_configured
+        and (embedder is None or nli is None)
+    ):
+        raise RuntimeError(
+            "APP_ENV=production requires CF_ACCOUNT_ID and CF_API_TOKEN. "
+            "Refusing to fall back to local models, which could mix "
+            "incompatible embeddings in the Qdrant collection."
+        )
 
     # ---------------------------------------------------------
     # Embedding provider
